@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+
+# Runtime state
+zhurong.pid
+zhurong.log
+state.json
+status.txt
+stop.flag
+
+# Site-specific calibration and logs
+calibration.json
+calibration.log
+backups/
