@@ -16,7 +16,24 @@ ZhuRong 是一个面向 [SGLang](https://github.com/sgl-project/sglang) 推理�
 - 提供 1～10 级可校准压力配置
 - 仅依赖 Python 标准库
 
-## 工作原理
+## 可选：SPF 单流快速恢复
+
+默认仍使用下面的原生优先级模式。若后端使用 `shortest-prefill-first`、关闭原生优先级并开启指标，可显式选择这一模式。它依靠客户端观察业务并取消自己的请求，**不提供服务端抢占保证**。只直连一个受信任的副本，不经过负载均衡器。需要能读取 `/get_server_info`、`/metrics`、单行 `/v1/loads`，并事先验证后端支持按 `rid` 精确取消。每个副本仅运行一个控制器，各自使用独立目录。
+
+```bash
+export ZHURONG_API_ENDPOINT=http://127.0.0.1:30000
+export ZHURONG_FAST_IDLE=http
+export ZHURONG_IDLE_GRACE=1
+export ZHURONG_METRICS_INTERVAL=0.5
+bash start.sh 1
+```
+
+- `http`：使用 `/generate`，要求后端返回同一 `rid` 的流式元数据，并按路径提供 POST 累计和活跃计数。仅当有输出且收到 `[DONE]`、未取消、累计计数完全匹配、调度器连续两次空闲时，才允许在本地判断中扣除一条已结束的 HTTP 计数，最多 2.8 秒。不修改后端指标。
+- `labels`：使用 `/v1/chat/completions`。需额外设置独占的 `ZHURONG_NATIVE_SCOPE`，后端允许通过 `x-custom-labels` 写入 `zhurong_scope`，且已有非自有首 Token 指标。业务计数变化（包括重置）、排队、待预填充或指标异常均会撤销许可。
+
+仅支持强度 1、单流、最多 2048 token，不使用校准档位。连续空闲确认默认 1 秒，可设为 3 秒。每 0.5 秒检查一次，许可有效期 0.9 秒；只取消当前进程登记的唯一请求。取消失败后需确认排空再计时。`status.json` 和 `events.jsonl` 仅用于本地诊断。停用时先 `bash stop.sh`，再清除以上快速模式变量；仅在后端重新满足原生优先级要求时才启动默认模式。
+
+## 默认模式工作原理
 
 ```text
 真实请求（默认 priority=0） ─┐

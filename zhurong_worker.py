@@ -45,6 +45,7 @@ LOG_PATH = BASE / "zhurong.log"
 STATE_INTERVAL = 30
 REQUEST_TIMEOUT = 600
 BURNER_PRIORITY = -100
+RID_PREFIX = "zhurong-"
 REAL_DEFAULT_PRIORITY = 0
 METRICS_INTERVAL = float(os.environ.get("ZHURONG_METRICS_INTERVAL", "1"))
 IDLE_GRACE = float(os.environ.get("ZHURONG_IDLE_GRACE", "60"))
@@ -572,6 +573,7 @@ def request_loop(
     worker_index: int,
     control: DynamicControl,
     active: ActiveRequests,
+    stream=fire_stream_once,
 ) -> None:
     """Issue requests only while the controller assigns this worker a slot."""
     while running.is_set():
@@ -580,14 +582,14 @@ def request_loop(
             time.sleep(0.2)
             continue
         _, profile = assignment
-        rid = f"zhurong-{os.getpid()}-{worker_index}-{uuid.uuid4().hex}"
+        rid = f"{RID_PREFIX}{os.getpid()}-{worker_index}-{uuid.uuid4().hex}"
         cancelled = active.register(rid)
         if control.profile_for_worker(worker_index) is None:
             active.discard(rid)
             continue
         stats.begin()
         try:
-            ok, latency, reason, was_cancelled = fire_stream_once(
+            ok, latency, reason, was_cancelled = stream(
                 API_ENDPOINT, model, profile, rid, cancelled
             )
             stats.finish(ok, latency, reason, cancelled=was_cancelled)
@@ -704,7 +706,7 @@ def state_loop(
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, adapter=None) -> int:
     """Run the persistent Kimi-K3 stress worker."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -717,14 +719,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     levels, profile_source = load_calibrated_levels()
+    if adapter is not None:
+        if intensity != 1:
+            raise ValueError("fast idle requires intensity 1")
+        levels, profile_source = fallback_levels(), "fastidle"
     maximum_profile = profile_for_intensity(intensity, levels)
     model = model_id_of()
     running = threading.Event()
     running.set()
     stats = RequestStats()
     control = DynamicControl(levels)
-    active = ActiveRequests()
-    policy = AdaptivePolicy(intensity)
+    if adapter is None:
+        active = ActiveRequests()
+        policy = AdaptivePolicy(intensity)
+        stream, controller_fn = fire_stream_once, controller_loop
+    else:
+        active, policy, stream, controller_fn = adapter.attach(running, control)
     started_at = time.strftime("%F %T")
     STOP_FLAG.unlink(missing_ok=True)
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
@@ -738,16 +748,16 @@ def main(argv: list[str] | None = None) -> int:
     workers = [
         threading.Thread(
             target=request_loop,
-            args=(running, stats, model, index, control, active),
+            args=(running, stats, model, index, control, active, stream),
             daemon=True,
             name=f"request-{index}",
         )
-        for index in range(8)
+        for index in range(1 if adapter else 8)
     ]
     for thread in workers:
         thread.start()
     controller = threading.Thread(
-        target=controller_loop,
+        target=controller_fn,
         args=(running, policy, control, active),
         daemon=True,
         name="dynamic-controller",
@@ -772,7 +782,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[{time.strftime('%T')}] started target=sglang intensity={intensity} "
         f"max_profile={maximum_profile} source={profile_source} model={model} "
-        f"priority={BURNER_PRIORITY} idle_grace={IDLE_GRACE}s ramp={RAMP_INTERVAL}s",
+        f"priority={BURNER_PRIORITY if adapter is None else 'SPF'} "
+        f"idle_grace={policy.idle_grace}s ramp={RAMP_INTERVAL}s",
         flush=True,
     )
     try:
@@ -797,4 +808,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if mode := os.getenv("ZHURONG_FAST_IDLE"):
+        # Make the same worker definitions available to both optional adapters.
+        sys.modules["zhurong_worker"] = sys.modules[__name__]
+        from fastidle import FastIdle
+
+        raise SystemExit(main(adapter=FastIdle(mode)))
     raise SystemExit(main())

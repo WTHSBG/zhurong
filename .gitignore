@@ -9,6 +9,10 @@ zhurong.pid
 zhurong.log
 state.json
 status.txt
+status.json
+events.jsonl
+events.prev
+native-yield-proof.json
 stop.flag
 
 # Site-specific calibration and logs
